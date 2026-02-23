@@ -1,0 +1,65 @@
+# urlcv/email-deliverability-checker
+
+Check SPF, DMARC, MX, DKIM, mail-server blacklist (DNSBL) and domain age for any domain to diagnose email delivery and spam issues.
+
+**Live tool:** [urlcv.com/tools/email-deliverability-checker](https://urlcv.com/tools/email-deliverability-checker)
+
+Part of **[URLCV](https://urlcv.com)** — the recruitment platform that helps agencies present candidates professionally.
+
+---
+
+## What it checks
+
+- **SPF** — TXT record on the domain (authorised sending servers)
+- **DMARC** — TXT record on `_dmarc.<domain>` (policy for failed auth)
+- **MX** — Mail exchange records (where incoming mail goes)
+- **DKIM** — Optional: TXT record for a given selector at `{selector}._domainkey.<domain>`
+- **Blacklist** — Whether the domain’s mail server IPs are listed on Spamhaus ZEN (DNSBL)
+- **Domain age** — Registration date via RDAP; notes if the domain is very new
+
+Results include plain-language issues and recommendations (e.g. add DMARC, request delisting, warm up a new domain).
+
+---
+
+## Requirements
+
+- PHP **8.2** or higher
+- Laravel (for the tool UI and queue); the core checker only uses PHP’s `dns_get_record()` and one HTTP request for RDAP
+
+---
+
+## Installation
+
+```bash
+composer require urlcv/email-deliverability-checker
+```
+
+Register the service provider (auto-discovered when using Laravel) and add the tool class to your `config/tools.php` if you use the URLCV tools hub.
+
+---
+
+## Usage (standalone)
+
+```php
+use URLCV\EmailDeliverabilityChecker\EmailDeliverabilityChecker;
+
+$checker = new EmailDeliverabilityChecker();
+$domain  = $checker->normalizeDomain('you@example.com'); // => 'example.com'
+$result  = $checker->check($domain, 'default');          // optional DKIM selector
+
+// $result contains: domain, spf, dmarc, mx, dkim, blacklist, domain_age, issues, recommendations
+```
+
+---
+
+## Free online tool
+
+Use the tool in your browser (no install):
+
+**[urlcv.com/tools/email-deliverability-checker](https://urlcv.com/tools/email-deliverability-checker)**
+
+---
+
+## License
+
+MIT.

@@ -1,0 +1,32 @@
+{
+    "name": "urlcv/email-deliverability-checker",
+    "description": "Check SPF, DMARC, MX, DKIM, blacklist and domain age for a domain to diagnose email delivery and spam issues. Powers the free tool at urlcv.com.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["email", "deliverability", "spf", "dmarc", "dkim", "dns", "dnsbl", "rdap"],
+    "homepage": "https://urlcv.com/tools/email-deliverability-checker",
+    "authors": [{"name": "URLCV", "homepage": "https://urlcv.com"}],
+    "require": {
+        "php": "^8.2"
+    },
+    "suggest": {
+        "illuminate/support": "Required for Laravel integration (Blade views)"
+    },
+    "autoload": {
+        "psr-4": {
+            "URLCV\\EmailDeliverabilityChecker\\": "src/"
+        }
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "extra": {
+        "laravel": {
+            "providers": [
+                "URLCV\\EmailDeliverabilityChecker\\Laravel\\EmailDeliverabilityCheckerServiceProvider"
+            ]
+        }
+    }
+}
