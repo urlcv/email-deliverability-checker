@@ -93,12 +93,12 @@ MD;
 
     public function mode(): string
     {
-        return 'backend';
+        return 'sync';
     }
 
     public function isAsync(): bool
     {
-        return true;
+        return false;
     }
 
     public function isPublic(): bool
