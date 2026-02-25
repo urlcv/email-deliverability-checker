@@ -21,7 +21,7 @@ class EmailDeliverabilityCheckerTool implements ToolInterface
 
     public function summary(): string
     {
-        return 'Diagnose why emails aren’t arriving or get flagged as spam: check SPF, DMARC, MX, DKIM, blacklists and domain age.';
+        return "Diagnose why emails aren't arriving or get flagged as spam: check SPF, DMARC, MX, DKIM, blacklists and domain age.";
     }
 
     public function descriptionMd(): ?string
@@ -31,16 +31,20 @@ class EmailDeliverabilityCheckerTool implements ToolInterface
 
 Enter a domain or email address to run checks that commonly affect delivery and spam placement:
 
-- **SPF** — Is your domain authorised to send mail from the right servers?
-- **DMARC** — Do you have a policy telling receivers what to do with failed authentication?
+- **SPF** — Is your domain authorised to send mail from the right servers? We also check the `all` mechanism strength (`+all`, `~all`, `-all`).
+- **DMARC** — Do you have a policy telling receivers what to do with failed authentication? We flag `p=none` (monitor only) and suggest upgrading to `p=quarantine` or `p=reject`.
 - **MX** — Where does incoming mail for this domain go?
 - **DKIM** — Optional: check that a DKIM selector is published (improves deliverability).
-- **Blacklist** — Are the domain’s mail server IPs listed on Spamhaus? Listings can cause spam filtering.
+- **PTR / Reverse DNS** — Do your mail server IPs have reverse DNS? Many spam filters reject mail from IPs with no PTR record.
+- **Blacklist (IP)** — Are the domain's mail server IPs listed on Spamhaus ZEN? Listings can cause spam filtering.
+- **Domain blocklist (DBL)** — Is the domain itself listed on dbl.spamhaus.org?
+- **BIMI** — Do you have a Brand Indicators for Message Identification record? Helps show your logo in Gmail and Yahoo.
+- **TLS-RPT** — Do you publish a TLS reporting record so you get notified of TLS connection failures?
 - **Domain age** — New domains are often treated more cautiously; we show age and suggest warm-up if needed.
 
 ### Use cases
 
-- You’ve changed email address or domain and people aren’t getting your emails.
+- You've changed email address or domain and people aren't getting your emails.
 - Emails are going to spam; you want to see if DNS or blacklist is the cause.
 - Quick audit before scaling up email volume.
 MD;
@@ -65,7 +69,7 @@ MD;
                 'placeholder' => 'example.com or you@example.com',
                 'required'    => true,
                 'max_length'  => 253,
-                'help'        => 'We’ll check DNS and reputation for this domain.',
+                'help'        => "We'll check DNS and reputation for this domain.",
             ],
             'dkim_selector' => [
                 'type'        => 'string',

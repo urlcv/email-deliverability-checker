@@ -7,6 +7,7 @@ namespace URLCV\EmailDeliverabilityChecker;
 final class EmailDeliverabilityChecker
 {
     private const DNSBL_ZEN = 'zen.spamhaus.org';
+    private const DNSBL_DBL = 'dbl.spamhaus.org';
     private const RDAP_TIMEOUT = 5;
     private const NEW_DOMAIN_MONTHS = 6;
 
@@ -45,28 +46,48 @@ final class EmailDeliverabilityChecker
             ];
         }
 
-        $spf     = $this->checkSpf($domain);
-        $dmarc   = $this->checkDmarc($domain);
-        $mx      = $this->checkMx($domain);
-        $dkim    = $dkimSelector !== null && $dkimSelector !== ''
+        $spf       = $this->checkSpf($domain);
+        $dmarc     = $this->checkDmarc($domain);
+        $mx        = $this->checkMx($domain);
+        $dkim      = $dkimSelector !== null && $dkimSelector !== ''
             ? $this->checkDkim($domain, $dkimSelector)
             : $this->checkDkimCommonSelectors($domain);
-        $blacklist = $this->checkBlacklist($mx);
+        $ptr       = $this->checkPtr($mx);
+        $blacklist  = $this->checkBlacklist($mx);
+        $domainBl  = $this->checkDomainBlocklist($domain);
+        $bimi      = $this->checkBimi($domain);
+        $tlsRpt    = $this->checkTlsRpt($domain);
         $domainAge = $this->checkDomainAge($domain);
 
         $issues = [];
         $recommendations = [];
 
+        // SPF checks
         if (!$spf['present']) {
             $issues[] = 'SPF record is missing.';
             $recommendations[] = 'Add an SPF (TXT) record so receivers know which servers can send mail for your domain.';
         } elseif (!empty($spf['invalid'])) {
             $issues[] = 'SPF record may be invalid: ' . $spf['invalid'];
+        } else {
+            // Policy strength checks
+            if ($spf['policy'] === 'pass') {
+                $issues[] = 'SPF uses `+all` — any server on the internet can send as your domain. Fix this immediately.';
+            } elseif ($spf['policy'] === 'softfail' || $spf['policy'] === 'neutral' || $spf['policy'] === null) {
+                $label = $spf['policy'] === 'softfail' ? '`~all` (soft fail)' : '`?all` or no `all` mechanism';
+                $recommendations[] = 'SPF uses ' . $label . '. Upgrading to `-all` (hard fail) gives stronger protection.';
+            }
         }
 
+        // DMARC checks
         if (!$dmarc['present']) {
             $issues[] = 'DMARC record is missing.';
             $recommendations[] = 'Add a DMARC record at _dmarc.' . $domain . ' to reduce spam placement and protect against spoofing.';
+        } else {
+            if ($dmarc['policy'] === 'none') {
+                $issues[] = 'DMARC policy is `p=none` (monitor only). Failing emails are still delivered. Upgrade to `p=quarantine` or `p=reject`.';
+            } elseif ($dmarc['policy'] === 'quarantine') {
+                $recommendations[] = 'DMARC is set to `p=quarantine`. Consider upgrading to `p=reject` for the strongest protection.';
+            }
         }
 
         if (empty($mx['hosts'])) {
@@ -76,12 +97,34 @@ final class EmailDeliverabilityChecker
         if ($dkim['checked'] && empty($dkim['found'])) {
             $sel = $dkimSelector ?? ($dkim['selectors_checked'] ?? 'selector');
             $issues[] = 'DKIM record not found' . (isset($dkim['selectors_checked']) ? ' for common selectors.' : ' for selector "' . $sel . '".');
-            $recommendations[] = 'Publish a DKIM TXT record (or enter your provider’s selector in the form to check it).';
+            $recommendations[] = "Publish a DKIM TXT record (or enter your provider's selector in the form to check it).";
+        }
+
+        // PTR checks
+        foreach ($ptr['results'] as $entry) {
+            if (!$entry['has_ptr']) {
+                $issues[] = 'Mail server IP ' . $entry['ip'] . ' has no reverse DNS (PTR) record. Many filters reject mail from IPs without rDNS.';
+            }
         }
 
         foreach ($blacklist['listed'] as $entry) {
             $issues[] = $entry['ip'] . ' (mail server) is listed on ' . $entry['list'] . '.';
             $recommendations[] = 'Request delisting from ' . $entry['list'] . ' or fix the cause of the listing (e.g. compromised server, open relay).';
+        }
+
+        // Domain blocklist
+        if ($domainBl['listed']) {
+            $issues[] = 'Domain is listed on dbl.spamhaus.org. This will cause many filters to reject or spam-classify your email.';
+        }
+
+        // BIMI
+        if (!$bimi['present']) {
+            $recommendations[] = 'Adding a BIMI record with a verified logo can improve inbox placement and brand trust in Gmail and Yahoo.';
+        }
+
+        // TLS-RPT
+        if (!$tlsRpt['present']) {
+            $recommendations[] = 'Add a TLS-RPT record to receive reports when TLS connections to your mail servers fail.';
         }
 
         if ($domainAge['known'] && $domainAge['months_old'] !== null && $domainAge['months_old'] < self::NEW_DOMAIN_MONTHS) {
@@ -92,20 +135,24 @@ final class EmailDeliverabilityChecker
         $recommendations[] = 'Avoid purchased lists and sudden volume spikes to protect deliverability.';
 
         return [
-            'domain'         => $domain,
-            'spf'            => $spf,
-            'dmarc'          => $dmarc,
-            'mx'             => $mx,
-            'dkim'           => $dkim,
-            'blacklist'      => $blacklist,
-            'domain_age'     => $domainAge,
-            'issues'         => $issues,
-            'recommendations' => array_unique($recommendations),
+            'domain'          => $domain,
+            'spf'             => $spf,
+            'dmarc'           => $dmarc,
+            'mx'              => $mx,
+            'dkim'            => $dkim,
+            'ptr'             => $ptr,
+            'bimi'            => $bimi,
+            'domain_bl'       => $domainBl,
+            'tls_rpt'         => $tlsRpt,
+            'blacklist'       => $blacklist,
+            'domain_age'      => $domainAge,
+            'issues'          => $issues,
+            'recommendations' => array_values(array_unique($recommendations)),
         ];
     }
 
     /**
-     * @return array{present: bool, record: string|null, invalid: string|null}
+     * @return array{present: bool, record: string|null, invalid: string|null, policy: string|null}
      */
     private function checkSpf(string $domain): array
     {
@@ -113,10 +160,12 @@ final class EmailDeliverabilityChecker
         foreach ($txt as $r) {
             $v = $r['txt'] ?? '';
             if (str_starts_with($v, 'v=spf1')) {
+                $policy = $this->parseSpfPolicy($v);
                 return [
                     'present' => true,
                     'record'  => $v,
                     'invalid' => null,
+                    'policy'  => $policy,
                 ];
             }
         }
@@ -124,11 +173,32 @@ final class EmailDeliverabilityChecker
             'present' => false,
             'record'  => null,
             'invalid' => null,
+            'policy'  => null,
         ];
     }
 
     /**
-     * @return array{present: bool, record: string|null}
+     * Parse the `all` mechanism from an SPF record string.
+     * Returns 'pass', 'softfail', 'hardfail', 'neutral', or null.
+     */
+    private function parseSpfPolicy(string $record): ?string
+    {
+        // Match the `all` mechanism with optional qualifier: +all, -all, ~all, ?all
+        if (preg_match('/(?:^|\s)([+\-~?]?)all(?:\s|$)/i', $record, $m)) {
+            $qualifier = $m[1];
+            return match ($qualifier) {
+                '+', ''  => 'pass',
+                '-'      => 'hardfail',
+                '~'      => 'softfail',
+                '?'      => 'neutral',
+                default  => null,
+            };
+        }
+        return null;
+    }
+
+    /**
+     * @return array{present: bool, record: string|null, policy: string|null}
      */
     private function checkDmarc(string $domain): array
     {
@@ -137,16 +207,37 @@ final class EmailDeliverabilityChecker
         foreach ($txt as $r) {
             $v = $r['txt'] ?? '';
             if (str_starts_with($v, 'v=DMARC1')) {
+                $policy = $this->parseDmarcPolicy($v);
                 return [
                     'present' => true,
                     'record'  => $v,
+                    'policy'  => $policy,
                 ];
             }
         }
         return [
             'present' => false,
             'record'  => null,
+            'policy'  => null,
         ];
+    }
+
+    /**
+     * Parse the `p=` tag from a DMARC record string.
+     * Returns 'none', 'quarantine', 'reject', or null.
+     */
+    private function parseDmarcPolicy(string $record): ?string
+    {
+        if (preg_match('/(?:^|;)\s*p=([a-z]+)/i', $record, $m)) {
+            $p = strtolower($m[1]);
+            return match ($p) {
+                'none'       => 'none',
+                'quarantine' => 'quarantine',
+                'reject'     => 'reject',
+                default      => null,
+            };
+        }
+        return null;
     }
 
     /**
@@ -221,6 +312,63 @@ final class EmailDeliverabilityChecker
     }
 
     /**
+     * Check PTR / reverse DNS records for each MX server IP.
+     *
+     * @param array{hosts: list<array{host: string, priority: int}>} $mx
+     * @return array{results: list<array{host: string, ip: string, ptr: string|null, has_ptr: bool}>}
+     */
+    private function checkPtr(array $mx): array
+    {
+        $results = [];
+        foreach ($mx['hosts'] ?? [] as $h) {
+            $host = $h['host'] ?? '';
+            if ($host === '') {
+                continue;
+            }
+            $aRecords = @dns_get_record($host, DNS_A);
+            if (!is_array($aRecords)) {
+                continue;
+            }
+            foreach ($aRecords as $r) {
+                $ip = $r['ip'] ?? null;
+                if ($ip === null) {
+                    continue;
+                }
+                $ptr = $this->getPtrRecord($ip);
+                $results[] = [
+                    'host'    => $host,
+                    'ip'      => $ip,
+                    'ptr'     => $ptr,
+                    'has_ptr' => $ptr !== null,
+                ];
+            }
+        }
+        return ['results' => $results];
+    }
+
+    /**
+     * Perform a reverse DNS lookup for an IPv4 address. Returns the PTR hostname or null.
+     */
+    private function getPtrRecord(string $ip): ?string
+    {
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            return null;
+        }
+        $reversed = implode('.', array_reverse(explode('.', $ip)));
+        $query    = $reversed . '.in-addr.arpa';
+        $records  = @dns_get_record($query, DNS_PTR);
+        if (!is_array($records) || $records === []) {
+            return null;
+        }
+        foreach ($records as $r) {
+            if (isset($r['target']) && $r['target'] !== '') {
+                return rtrim($r['target'], '.');
+            }
+        }
+        return null;
+    }
+
+    /**
      * @param array{hosts: list<array{host: string}>} $mx
      * @return array{listed: list<array{ip: string, list: string}>, checked: list<string>, error: string|null}
      */
@@ -252,6 +400,79 @@ final class EmailDeliverabilityChecker
             'listed'  => $listed,
             'checked' => $ips,
             'error'   => $mx['error'] ?? null,
+        ];
+    }
+
+    /**
+     * Check if the domain itself is listed on Spamhaus DBL.
+     * A response in the 127.0.1.x range means listed.
+     *
+     * @return array{listed: bool, list: string}
+     */
+    private function checkDomainBlocklist(string $domain): array
+    {
+        $query   = $domain . '.' . self::DNSBL_DBL;
+        $records = @dns_get_record($query, DNS_A);
+        $listed  = false;
+        if (is_array($records)) {
+            foreach ($records as $r) {
+                if (isset($r['ip']) && str_starts_with($r['ip'], '127.0.1.')) {
+                    $listed = true;
+                    break;
+                }
+            }
+        }
+        return [
+            'listed' => $listed,
+            'list'   => self::DNSBL_DBL,
+        ];
+    }
+
+    /**
+     * Check for a BIMI record at default._bimi.{domain}.
+     *
+     * @return array{present: bool, record: string|null}
+     */
+    private function checkBimi(string $domain): array
+    {
+        $host = 'default._bimi.' . $domain;
+        $txt  = $this->getTxtRecords($host);
+        foreach ($txt as $r) {
+            $v = $r['txt'] ?? '';
+            if (str_starts_with($v, 'v=BIMI1')) {
+                return [
+                    'present' => true,
+                    'record'  => $v,
+                ];
+            }
+        }
+        return [
+            'present' => false,
+            'record'  => null,
+        ];
+    }
+
+    /**
+     * Check for a TLS-RPT record at _smtp._tls.{domain}.
+     *
+     * @return array{present: bool, record: string|null}
+     */
+    private function checkTlsRpt(string $domain): array
+    {
+        $host = '_smtp._tls.' . $domain;
+        $txt  = $this->getTxtRecords($host);
+        foreach ($txt as $r) {
+            $v = $r['txt'] ?? '';
+            if (str_starts_with($v, 'v=TLSRPTv1')) {
+                return [
+                    'present' => true,
+                    'record'  => $v,
+                ];
+            }
+        }
+        return [
+            'present' => false,
+            'record'  => null,
         ];
     }
 
