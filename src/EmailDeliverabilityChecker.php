@@ -10,6 +10,9 @@ final class EmailDeliverabilityChecker
     private const RDAP_TIMEOUT = 5;
     private const NEW_DOMAIN_MONTHS = 6;
 
+    /** Common DKIM selectors to try when user does not provide one */
+    private const COMMON_DKIM_SELECTORS = ['default', 'google', 'selector1', 'selector2', 'k1', 'mail', 's1', 'dkim'];
+
     /**
      * Normalize input to a domain: strip optional email local part and clean.
      */
@@ -45,7 +48,9 @@ final class EmailDeliverabilityChecker
         $spf     = $this->checkSpf($domain);
         $dmarc   = $this->checkDmarc($domain);
         $mx      = $this->checkMx($domain);
-        $dkim    = $dkimSelector !== null ? $this->checkDkim($domain, $dkimSelector) : ['checked' => false, 'reason' => 'No selector provided'];
+        $dkim    = $dkimSelector !== null && $dkimSelector !== ''
+            ? $this->checkDkim($domain, $dkimSelector)
+            : $this->checkDkimCommonSelectors($domain);
         $blacklist = $this->checkBlacklist($mx);
         $domainAge = $this->checkDomainAge($domain);
 
@@ -69,8 +74,9 @@ final class EmailDeliverabilityChecker
         }
 
         if ($dkim['checked'] && empty($dkim['found'])) {
-            $issues[] = 'DKIM record not found for selector "' . $dkimSelector . '".';
-            $recommendations[] = 'Publish a DKIM TXT record for your selector, or fix the selector name.';
+            $sel = $dkimSelector ?? ($dkim['selectors_checked'] ?? 'selector');
+            $issues[] = 'DKIM record not found' . (isset($dkim['selectors_checked']) ? ' for common selectors.' : ' for selector "' . $sel . '".');
+            $recommendations[] = 'Publish a DKIM TXT record (or enter your provider’s selector in the form to check it).';
         }
 
         foreach ($blacklist['listed'] as $entry) {
@@ -166,7 +172,9 @@ final class EmailDeliverabilityChecker
     }
 
     /**
-     * @return array{checked: bool, found: bool, record: string|null, reason?: string}
+     * Check a single DKIM selector.
+     *
+     * @return array{checked: bool, found: bool, record: string|null, selector?: string}
      */
     private function checkDkim(string $domain, string $selector): array
     {
@@ -176,16 +184,39 @@ final class EmailDeliverabilityChecker
             $v = $r['txt'] ?? '';
             if (str_contains($v, 'v=DKIM1') || str_contains($v, 'p=')) {
                 return [
-                    'checked' => true,
-                    'found'   => true,
-                    'record'  => $v,
+                    'checked'  => true,
+                    'found'    => true,
+                    'record'   => $v,
+                    'selector' => $selector,
                 ];
             }
         }
         return [
-            'checked' => true,
-            'found'   => false,
-            'record'  => null,
+            'checked'  => true,
+            'found'    => false,
+            'record'   => null,
+            'selector' => $selector,
+        ];
+    }
+
+    /**
+     * When no selector is provided, try common selectors and report the first found or none.
+     *
+     * @return array{checked: bool, found: bool, record: string|null, selector?: string, selectors_checked?: list<string>}
+     */
+    private function checkDkimCommonSelectors(string $domain): array
+    {
+        foreach (self::COMMON_DKIM_SELECTORS as $selector) {
+            $result = $this->checkDkim($domain, $selector);
+            if ($result['found']) {
+                return $result;
+            }
+        }
+        return [
+            'checked'          => true,
+            'found'            => false,
+            'record'           => null,
+            'selectors_checked' => self::COMMON_DKIM_SELECTORS,
         ];
     }
 
@@ -248,7 +279,30 @@ final class EmailDeliverabilityChecker
      */
     private function checkDomainAge(string $domain): array
     {
-        $url = 'https://rdap.org/domain/' . strtolower($domain);
+        $domain = strtolower($domain);
+        $result = $this->fetchDomainAgeFromRdap($domain, 'https://rdap.org/domain/' . $domain);
+        if ($result !== null) {
+            return $result;
+        }
+        $result = $this->fetchDomainAgeFromBootstrap($domain);
+        if ($result !== null) {
+            return $result;
+        }
+        return [
+            'known'      => false,
+            'created_at' => null,
+            'months_old' => null,
+            'error'      => 'Domain age could not be retrieved (optional for deliverability).',
+        ];
+    }
+
+    /**
+     * Try to get domain age from a single RDAP URL. Returns null on failure.
+     *
+     * @return array{known: bool, created_at: string|null, months_old: int|null, error: string|null}|null
+     */
+    private function fetchDomainAgeFromRdap(string $domain, string $url): ?array
+    {
         $ctx = stream_context_create([
             'http' => [
                 'timeout' => self::RDAP_TIMEOUT,
@@ -257,11 +311,11 @@ final class EmailDeliverabilityChecker
         ]);
         $raw = @file_get_contents($url, false, $ctx);
         if ($raw === false) {
-            return ['known' => false, 'created_at' => null, 'months_old' => null, 'error' => 'Could not retrieve domain registration data.'];
+            return null;
         }
         $data = json_decode($raw, true);
         if (!is_array($data) || !isset($data['events'])) {
-            return ['known' => false, 'created_at' => null, 'months_old' => null, 'error' => null];
+            return null;
         }
         $createdAt = null;
         foreach ($data['events'] as $event) {
@@ -271,7 +325,7 @@ final class EmailDeliverabilityChecker
             }
         }
         if ($createdAt === null) {
-            return ['known' => false, 'created_at' => null, 'months_old' => null, 'error' => null];
+            return null;
         }
         try {
             $dt = new \DateTimeImmutable($createdAt);
@@ -287,6 +341,51 @@ final class EmailDeliverabilityChecker
         } catch (\Throwable) {
             return ['known' => true, 'created_at' => $createdAt, 'months_old' => null, 'error' => null];
         }
+    }
+
+    /**
+     * Use IANA RDAP bootstrap to find the TLD's RDAP server and query it.
+     *
+     * @return array{known: bool, created_at: string|null, months_old: int|null, error: string|null}|null
+     */
+    private function fetchDomainAgeFromBootstrap(string $domain): ?array
+    {
+        $labels = array_reverse(explode('.', $domain));
+        $tld = $labels[0] ?? '';
+        if ($tld === '') {
+            return null;
+        }
+        $ctx = stream_context_create([
+            'http' => [
+                'timeout' => self::RDAP_TIMEOUT,
+                'header'  => "Accept: application/json\r\n",
+            ],
+        ]);
+        $bootstrapRaw = @file_get_contents('https://data.iana.org/rdap/dns.json', false, $ctx);
+        if ($bootstrapRaw === false) {
+            return null;
+        }
+        $bootstrap = json_decode($bootstrapRaw, true);
+        if (!is_array($bootstrap) || !isset($bootstrap['services'])) {
+            return null;
+        }
+        $baseUrl = null;
+        foreach ($bootstrap['services'] as $group) {
+            $entries = $group[0] ?? [];
+            $urls = $group[1] ?? [];
+            foreach ($entries as $entry) {
+                $entry = ltrim((string) $entry, '.');
+                if (strtolower($entry) === $tld && isset($urls[0])) {
+                    $baseUrl = rtrim((string) $urls[0], '/');
+                    break 2;
+                }
+            }
+        }
+        if ($baseUrl === null) {
+            return null;
+        }
+        $rdapUrl = $baseUrl . '/domain/' . $domain;
+        return $this->fetchDomainAgeFromRdap($domain, $rdapUrl);
     }
 
     /**
