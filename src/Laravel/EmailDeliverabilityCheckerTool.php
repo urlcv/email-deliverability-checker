@@ -88,7 +88,9 @@ MD;
         $domain  = $checker->normalizeDomain($input['domain_or_email'] ?? '');
         $selector = trim((string) ($input['dkim_selector'] ?? ''));
 
-        return $checker->check($domain, $selector !== '' ? $selector : null);
+        $result = $checker->check($domain, $selector !== '' ? $selector : null);
+
+        return array_merge($result, $this->addOutreachSignals($result));
     }
 
     public function mode(): string
@@ -124,5 +126,196 @@ MD;
     public function sortWeight(): int
     {
         return 85;
+    }
+
+    /**
+     * Add outreach-focused outputs on top of the DNS/reputation checks.
+     *
+     * The core checker already returns SPF/DMARC/DKIM/MX/PTR and blocklist results.
+     * This method converts those into:
+     * - an approximate sender score (0-100)
+     * - a simple verdict (green/amber/red)
+     * - top fixes to do first for outbound outreach
+     */
+    private function addOutreachSignals(array $result): array
+    {
+        $domain = (string) ($result['domain'] ?? '');
+
+        $spf = $result['spf'] ?? [];
+        $dmarc = $result['dmarc'] ?? [];
+        $dkim = $result['dkim'] ?? [];
+        $ptr = $result['ptr'] ?? [];
+        $mx = $result['mx'] ?? [];
+        $blacklist = $result['blacklist'] ?? [];
+        $domainBl = $result['domain_bl'] ?? [];
+        $domainAge = $result['domain_age'] ?? [];
+
+        $risk = 0;
+
+        // DMARC
+        if (!($dmarc['present'] ?? false)) {
+            $risk += 35;
+        } else {
+            $policy = $dmarc['policy'] ?? null;
+            if ($policy === 'none') {
+                $risk += 20;
+            }
+        }
+
+        // SPF
+        if (!($spf['present'] ?? false)) {
+            $risk += 25;
+        } else {
+            $policy = $spf['policy'] ?? null;
+            if ($policy === 'pass') {
+                $risk += 20;
+            } elseif (in_array($policy, ['softfail', 'neutral', null], true)) {
+                $risk += 10;
+            }
+        }
+
+        // DKIM
+        if (($dkim['checked'] ?? false) && !($dkim['found'] ?? false)) {
+            $risk += 15;
+        }
+
+        // MX presence (basic sanity)
+        $hasMx = !empty($mx['hosts']) && is_array($mx['hosts']);
+        if (!$hasMx) {
+            $risk += 10;
+        }
+
+        // Reverse DNS / PTR for sending IPs
+        $ptrResults = $ptr['results'] ?? [];
+        $missingPtr = 0;
+        foreach ($ptrResults as $entry) {
+            if (!empty($entry['has_ptr'])) {
+                continue;
+            }
+            $missingPtr++;
+        }
+        if ($missingPtr > 0) {
+            $risk += 12;
+        }
+
+        // Spamhaus IP blacklist
+        if (!empty($blacklist['listed'])) {
+            $risk += 30;
+        }
+
+        // Spamhaus domain blocklist
+        if (!empty($domainBl['listed'])) {
+            $risk += 35;
+        }
+
+        // Domain age (warm-up suggestion)
+        $warmMonths = $domainAge['months_old'] ?? null;
+        $warmKnown = $domainAge['known'] ?? false;
+        if ($warmKnown && is_int($warmMonths) && $warmMonths > 0 && $warmMonths < 6) {
+            $risk += 10;
+        }
+
+        $senderScore = (int) max(0, min(100, round(100 - $risk)));
+        $outreachVerdict = $senderScore >= 80 ? 'green' : ($senderScore >= 55 ? 'amber' : 'red');
+
+        $topFixes = $this->buildTopFixes($result, $domain);
+
+        $warmupNote = null;
+        if ($warmKnown && is_int($warmMonths) && $warmMonths > 0 && $warmMonths < 6) {
+            $warmupNote = sprintf('Domain appears new (about %d months). Consider warming up gradually before scaling outreach.', $warmMonths);
+        }
+
+        return [
+            'sender_score_approx' => $senderScore,
+            'outreach_verdict' => $outreachVerdict,
+            'top_fixes' => $topFixes,
+            'warmup_note' => $warmupNote,
+        ];
+    }
+
+    /**
+     * Pick up to 3 fixes that matter most for outbound outreach.
+     *
+     * @return string[]
+     */
+    private function buildTopFixes(array $result, string $domain): array
+    {
+        $fixes = [];
+
+        $spf = $result['spf'] ?? [];
+        $dmarc = $result['dmarc'] ?? [];
+        $dkim = $result['dkim'] ?? [];
+        $ptr = $result['ptr'] ?? [];
+        $mx = $result['mx'] ?? [];
+        $blacklist = $result['blacklist'] ?? [];
+        $domainBl = $result['domain_bl'] ?? [];
+        $domainAge = $result['domain_age'] ?? [];
+
+        $ptrResults = $ptr['results'] ?? [];
+        $missingPtr = 0;
+        foreach ($ptrResults as $entry) {
+            if (!empty($entry['has_ptr'])) {
+                continue;
+            }
+            $missingPtr++;
+        }
+
+        if (!empty($domainBl['listed'])) {
+            $fixes[] = 'Your domain is blocklisted (Spamhaus DBL). Request delisting and investigate the cause.';
+        }
+
+        if (!empty($blacklist['listed'])) {
+            $fixes[] = 'Sending IP(s) are listed on Spamhaus ZEN (DNSBL). Request delisting or fix the underlying cause.';
+        }
+
+        if (!($dmarc['present'] ?? false)) {
+            $fixes[] = 'Add a DMARC record at _dmarc.' . $domain . ' (recommend p=quarantine or p=reject).';
+        } else {
+            $policy = $dmarc['policy'] ?? null;
+            if ($policy === 'none') {
+                $fixes[] = 'Upgrade DMARC from p=none to p=quarantine or p=reject for stronger protection.';
+            }
+        }
+
+        if (!($spf['present'] ?? false)) {
+            $fixes[] = 'Add an SPF (TXT) record for this domain so receivers know which servers are allowed to send.';
+        } else {
+            $policy = $spf['policy'] ?? null;
+            if ($policy === 'pass') {
+                $fixes[] = 'Fix SPF: remove +all and use -all (hard fail) to stop unauthorised sending.';
+            } elseif (in_array($policy, ['softfail', 'neutral', null], true)) {
+                $fixes[] = 'Strengthen SPF by moving toward an explicit fail policy (e.g. -all).';
+            }
+        }
+
+        if (($dkim['checked'] ?? false) && !($dkim['found'] ?? false)) {
+            $sel = (string) ($dkim['selector'] ?? '');
+            $suffix = $sel !== '' ? ' (selector: ' . $sel . ')' : '';
+            $fixes[] = 'Publish a DKIM record so recipients can verify message signatures.' . $suffix;
+        }
+
+        if ($missingPtr > 0) {
+            $fixes[] = 'Ensure reverse DNS (PTR) exists for your sending IPs (MX IPs). Many spam filters use rDNS.';
+        }
+
+        $warmKnown = $domainAge['known'] ?? false;
+        $warmMonths = $domainAge['months_old'] ?? null;
+        if ($warmKnown && is_int($warmMonths) && $warmMonths > 0 && $warmMonths < 6) {
+            $fixes[] = 'Warm up a new domain gradually before increasing outreach volume.';
+        }
+
+        if (empty($mx['hosts'])) {
+            $fixes[] = 'Check DNS: ensure the domain has valid MX records.';
+        }
+
+        // De-dupe while keeping order, then cut to 3.
+        $unique = [];
+        foreach ($fixes as $f) {
+            if (!in_array($f, $unique, true)) {
+                $unique[] = $f;
+            }
+        }
+
+        return array_slice($unique, 0, 3);
     }
 }
